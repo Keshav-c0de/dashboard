@@ -1,7 +1,16 @@
 from bs4 import BeautifulSoup
 import httpx
-import asyncio
 from playwright.async_api import async_playwright
+
+REQUEST_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 accessible_tools = [
     {
@@ -42,9 +51,14 @@ accessible_tools = [
 
 
 async def get_header(url):
+    url = normalize_url(url)
     links = []
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(
+            timeout=20.0,
+            headers=REQUEST_HEADERS,
+            follow_redirects=True,
+        ) as client:
             response = await client.get(url)
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'html.parser')
@@ -52,19 +66,36 @@ async def get_header(url):
             if header:
                 for link in header.find_all('a', href=True):
                     links.append(link['href'])
+            if not links:
+                for link in soup.find_all('a', href=True)[:20]:
+                    links.append(link['href'])
             return links         
             
     except httpx.RequestError as e:
         print(f"An error occurred while requesting {url}: {e}")
-        return None
+        return []
     except httpx.HTTPStatusError as e:
-        print(f"HTTP error occurred: {e}")
-        return None
+        print(f"HTTP error occurred with direct fetch, retrying via browser: {e}")
+        javascript_content = await fetch_javascript_content(url)
+        if not javascript_content:
+            return []
+        soup = BeautifulSoup(javascript_content, 'html.parser')
+        header = soup.find('header')
+        if not header:
+            return []
+        for link in header.find_all('a', href=True):
+            links.append(link['href'])
+        return links
     
 async def get_content(url):
-    garbage_tags = ["script", "style", "nav", "footer", "header", "aside", "svg", "form"]
+    url = normalize_url(url)
+    garbage_tags = ["style", "nav", "footer", "header", "aside", "svg", "form"]
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(
+            timeout=20.0,
+            headers=REQUEST_HEADERS,
+            follow_redirects=True,
+        ) as client:
             response = await client.get(url)
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'html.parser')
@@ -75,7 +106,7 @@ async def get_content(url):
                     soup = BeautifulSoup(javascript_content, 'html.parser')
                 else:
                     print(f"Failed to fetch JavaScript content for {url}")
-                    return None    
+                    return ""    
 
             for element in soup.find_all(garbage_tags):
                 element.decompose()
@@ -85,17 +116,34 @@ async def get_content(url):
         
     except httpx.RequestError as e:
         print(f"An error occurred while requesting {url}: {e}")
-        return None
+        return ""
     except httpx.HTTPStatusError as e:
-        print(f"HTTP error occurred: {e}")
-        return None
+        print(f"HTTP error occurred with direct fetch, retrying via browser: {e}")
+        javascript_content = await fetch_javascript_content(url)
+        if not javascript_content:
+            return ""
+
+        soup = BeautifulSoup(javascript_content, 'html.parser')
+        for element in soup.find_all(garbage_tags):
+            element.decompose()
+
+        clean_text = soup.get_text(separator=' ', strip=True)
+        return " ".join(clean_text.split())
+
+
+def normalize_url(url: str) -> str:
+    candidate = url.strip()
+    if candidate.startswith("http://") or candidate.startswith("https://"):
+        return candidate
+    return f"https://{candidate}"
 
 async def fetch_javascript_content(url):
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            page = await browser.new_page()
-            await page.goto(url, wait_until='networkidle')
+            page = await browser.new_page(user_agent=REQUEST_HEADERS["User-Agent"])
+            await page.goto(url, wait_until='domcontentloaded', timeout=30000)
+            await page.wait_for_timeout(1500)
             content = await page.content()
             await browser.close()
             return content

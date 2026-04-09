@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from .agent import ICPAutomation
 from .schema import Company
-from .db import create_db_and_tables, Company_table, get_async_session
+from .db import create_db_and_tables, Company_table, async_session_maker
 from .tools import accessible_tools
 from contextlib import asynccontextmanager
 import uuid
@@ -47,9 +47,7 @@ async def run_and_save(job_id, name):
         await automation.researcher_agent()
         await automation.maker_agent()
         
-        # 2. Use your generator as a context manager
-        # Since get_async_session() yields, we use 'async with'
-        async for session in get_async_session(): 
+        async with async_session_maker() as session:
             new_company = Company_table(
                 name=name,
                 website=automation.url,
@@ -59,8 +57,6 @@ async def run_and_save(job_id, name):
             )
             session.add(new_company)
             await session.commit()
-            await session.refresh(new_company)
-            break # Exit after the first yield/commit
 
         print(f"Analysis for {name} saved to database.")
 
@@ -88,7 +84,7 @@ async def get_status(id: str):
 
 @app.get("/companies")
 async def list_companies():
-    async for session in get_async_session():
+    async with async_session_maker() as session:
         rows = await session.execute(select(Company_table).order_by(Company_table.id.desc()))
         companies = rows.scalars().all()
 
